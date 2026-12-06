@@ -27,6 +27,16 @@
 #     previous watchdog broke.
 #   - Never touch a container that is stopped: that is a deliberate `app stop`.
 #
+# Planned night restart (added 2026-12). The runner's `node` process leaks
+# ~80-100 MB/day (upstream bug, unchanged by App Lab 0.13.2). Left alone it ran
+# ~8-day cycles whose last 3-4 days were degraded: fps 9.8 -> 5, up to 243 app
+# disconnects/day, heavy swapping, until 4912 stopped answering and the probe
+# above restarted it. So, while the service is HEALTHY, inside a night window
+# (02:00-05:00 America/Montreal by default), if node's RSS is above a limit
+# (500 MB by default), restart it once that night. Same hourly cap and log.
+# Its memory reading is held to the probe's standard: if it cannot be read,
+# nothing happens and that is logged once per day -- never a restart.
+#
 # Install (runs every 2 minutes):
 #   crontab -e
 #   */2 * * * * /home/arduino/ArduinoApps/detect-objects-on-camera-modified/tools/runner_watchdog.sh
@@ -50,9 +60,18 @@ FAIL_THRESHOLD="${WATCHDOG_FAIL_THRESHOLD:-3}"
 MAX_RESTARTS_PER_HOUR="${WATCHDOG_MAX_RESTARTS:-2}"
 DRY_RUN="${WATCHDOG_DRY_RUN:-0}"
 
+# Planned night restart. MEM_LIMIT_MB=0 disables it.
+MEM_LIMIT_MB="${WATCHDOG_MEM_LIMIT_MB:-500}"
+MEM_START_HOUR="${WATCHDOG_MEM_START_HOUR:-2}"   # inclusive, local time
+MEM_END_HOUR="${WATCHDOG_MEM_END_HOUR:-5}"       # exclusive, local time
+MEM_TZ="${WATCHDOG_MEM_TZ:-America/Montreal}"
+NOW_HOUR="${WATCHDOG_HOUR:-}"                    # test override only
+
 STATE_DIR="${WATCHDOG_STATE_DIR:-$HOME/.local/state/runner-watchdog}"
 FAIL_FILE="$STATE_DIR/consecutive_failures"
 HIST_FILE="$STATE_DIR/restart_history"
+MEM_DAY_FILE="$STATE_DIR/planned_restart_day"
+MEM_ERR_FILE="$STATE_DIR/mem_error_day"
 LOG_FILE="$STATE_DIR/watchdog.log"
 LOG_MAX_LINES=500
 
@@ -149,6 +168,71 @@ recent_restarts() {
     echo "$kept"
 }
 
+# Restart the container through the shared cap. $1 = reason for the log.
+do_restart() {
+    local reason="$1" restarts
+    restarts=$(recent_restarts)
+    if [ "$restarts" -ge "$MAX_RESTARTS_PER_HOUR" ]; then
+        log "BLOCKED ${reason}, but ${restarts} restart(s) in the last hour; cap is ${MAX_RESTARTS_PER_HOUR}. Not restarting -- investigate by hand."
+        return 1
+    fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRYRUN  would restart ${CONTAINER}: ${reason} (restarts_this_hour=${restarts})"
+        return 0
+    fi
+
+    log "RESTART ${reason}; restarting ${CONTAINER} (${restarts} prior restart(s) this hour)"
+    date +%s >> "$HIST_FILE"
+
+    docker restart "$CONTAINER" > /dev/null 2>&1
+    local rc=$?
+    if [ "$rc" -eq 0 ]; then
+        log "RESTART done"
+    else
+        log "RESTART FAILED with exit code ${rc}"
+    fi
+    return 0
+}
+
+# RSS of the runner's `node` process in MB, or nothing if it cannot be read.
+# `docker top` runs `ps` on the host against the container's processes; it is
+# not `docker exec`, so it does not depend on the runner image's toolset.
+node_rss_mb() {
+    docker top "$CONTAINER" -eo pid,comm,rss 2>/dev/null |
+        awk '$2 == "node" && $3 ~ /^[0-9]+$/ { print int($3 / 1024); exit }'
+}
+
+# Planned restart while healthy: inside the night window, node above the limit,
+# at most once per local day.
+night_memory_check() {
+    local hour today rss
+    if [ "$MEM_LIMIT_MB" -le 0 ]; then return; fi
+
+    hour="$NOW_HOUR"
+    if [ -z "$hour" ]; then hour=$(TZ="$MEM_TZ" date +%H); fi
+    hour=$((10#$hour))
+    if [ "$hour" -lt "$MEM_START_HOUR" ] || [ "$hour" -ge "$MEM_END_HOUR" ]; then return; fi
+
+    today=$(TZ="$MEM_TZ" date +%F)
+    if [ "$(cat "$MEM_DAY_FILE" 2>/dev/null)" = "$today" ]; then return; fi
+
+    rss=$(node_rss_mb)
+    if [ -z "$rss" ]; then
+        if [ "$(cat "$MEM_ERR_FILE" 2>/dev/null)" != "$today" ]; then
+            log "ERROR   cannot read node RSS for ${CONTAINER}; skipping planned restart"
+            echo "$today" > "$MEM_ERR_FILE"
+        fi
+        return
+    fi
+
+    if [ "$rss" -le "$MEM_LIMIT_MB" ]; then return; fi
+
+    if do_restart "PLANNED node RSS ${rss} MB above ${MEM_LIMIT_MB} MB in night window"; then
+        echo "$today" > "$MEM_DAY_FILE"
+    fi
+}
+
 main() {
     require_tools
 
@@ -176,6 +260,7 @@ main() {
             log "OK      service on ${PROBE_PORT} answering again after ${previous} failure(s)"
         fi
         echo 0 > "$FAIL_FILE"
+        night_memory_check
         trim_log
         exit 0
     fi
@@ -190,33 +275,11 @@ main() {
         exit 0
     fi
 
-    local restarts
-    restarts=$(recent_restarts)
-    if [ "$restarts" -ge "$MAX_RESTARTS_PER_HOUR" ]; then
-        log "BLOCKED service on ${PROBE_PORT} not answering (${failures}) but ${restarts} restart(s) in the last hour; cap is ${MAX_RESTARTS_PER_HOUR}. Not restarting -- investigate by hand."
-        trim_log
-        exit 0
-    fi
-
-    if [ "$DRY_RUN" = "1" ]; then
-        log "DRYRUN  would restart ${CONTAINER} (failures=${failures}, restarts_this_hour=${restarts})"
+    # BLOCKED keeps the failure count, so the next run retries as soon as the
+    # cap allows; a restart (or dry run) starts counting afresh.
+    if do_restart "service on ${PROBE_PORT} not answering ${failures}x"; then
         echo 0 > "$FAIL_FILE"
-        trim_log
-        exit 0
     fi
-
-    log "RESTART service on ${PROBE_PORT} not answering ${failures}x; restarting ${CONTAINER} (${restarts} prior restart(s) this hour)"
-    date +%s >> "$HIST_FILE"
-
-    docker restart "$CONTAINER" > /dev/null 2>&1
-    local rc=$?
-    if [ "$rc" -eq 0 ]; then
-        log "RESTART done"
-    else
-        log "RESTART FAILED with exit code ${rc}"
-    fi
-
-    echo 0 > "$FAIL_FILE"
     trim_log
 }
 

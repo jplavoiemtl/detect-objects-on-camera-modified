@@ -179,8 +179,9 @@ brick still reports `bounding_box_xyxy` in source-frame pixels (a real detection
 The brick directory also has `brick_compose.ventunoq.yaml` (`ei-qnn-models-runner`,
 for VENTUNO Q); the UNO Q uses `brick_compose.yaml`. `wsaccel` is still absent from the
 main image, so `capture.py` must keep `skip_utf8_validation` (see "Websocket UTF-8
-validation" below). Whether 0.13.2 fixes the runner `node` leak is to be read from the memory
-logger: before, ~85 MB/day with no browser viewer and ~200 MB/day with one.
+validation" below). 0.13.2 did **not** fix the runner `node` leak: a month of memlog
+(Nov 5 – Dec 6) gave ~99 MB/day with no browser viewer and ~78 MB/day with one (before
+the UTF-8 fix: ~85 and ~200). Handled by the watchdog's planned night restart.
 
 After any App Lab update, recheck: the app is running, the bbox units, clip duration,
 `./tools/test_runner_watchdog.sh`, and that `tools/runner_memlog.sh` still finds `node`.
@@ -399,6 +400,19 @@ running. Install it from here so the code and its documentation move together.
 | 3 consecutive failures | `docker restart`, record the timestamp |
 | Already 2 restarts this hour | Log `BLOCKED`, refuse — needs a human |
 | Service recovers | Log `OK`, reset the counter |
+| Healthy, 02:00–05:00 Montréal, `node` RSS > 500 MB | `PLANNED` restart, at most once per night, same hourly cap |
+| Healthy, night window, `node` RSS unreadable | Log `ERROR` once per day, **do nothing** |
+
+**Planned night restart (added 2026-12-06).** The runner's `node` leak (upstream,
+unchanged by App Lab 0.13.2) runs ~80–100 MB/day with or without a browser viewer
+once the UTF-8 fix removed the reconnect storms (memlog, Nov 5 – Dec 6). Left to the
+probe alone the runner lived ~8 days (restarts Nov 14, 22, 29, no OOM kills), but the
+last 3–4 days of each cycle were degraded: fps 9.8 → 5–7, up to 243 app disconnects
+a day, up to 85 GB/day of swap-in, ~130 MB free RAM. Degradation starts around
+500 MB, so the watchdog now restarts the runner at night once `node` passes that,
+before it degrades. Memory is read with `docker top -eo pid,comm,rss` (host `ps`,
+not `docker exec`). Expect a `PLANNED` line every ~3–4 nights; one every night means
+the leak got faster, none for a week means the reading broke or the leak was fixed.
 
 State and log live in `~/.local/state/runner-watchdog/`. The log self-trims to 500
 lines, deliberately: the in-app recovery loop it replaces wrote 36,087 lines in 55
@@ -424,7 +438,15 @@ Run it once by hand — silence and exit 0 means healthy:
 
 Tunable via environment: `WATCHDOG_FAIL_THRESHOLD` (3), `WATCHDOG_MAX_RESTARTS` (2),
 `WATCHDOG_PORT` (4912), `WATCHDOG_PROBE_TIMEOUT` (5), `WATCHDOG_CONTAINER`,
-`WATCHDOG_STATE_DIR`, `WATCHDOG_DRY_RUN`.
+`WATCHDOG_STATE_DIR`, `WATCHDOG_DRY_RUN`, `WATCHDOG_MEM_LIMIT_MB` (500; `0` disables
+the planned restart), `WATCHDOG_MEM_START_HOUR` (2) / `WATCHDOG_MEM_END_HOUR` (5,
+exclusive), `WATCHDOG_MEM_TZ` (`America/Montreal`), and `WATCHDOG_HOUR` (tests only).
+
+Dry-run the planned restart against the live runner without touching its state:
+
+```bash
+D=$(mktemp -d); WATCHDOG_DRY_RUN=1 WATCHDOG_HOUR=3 WATCHDOG_STATE_DIR=$D ./tools/runner_watchdog.sh; cat $D/watchdog.log; rm -rf $D
+```
 
 ### Runner memory logger (read-only)
 
@@ -461,7 +483,7 @@ tail ~/.local/state/runner-watchdog/memlog.log
 ### Testing the watchdog — run the suite, never a closed port
 
 ```bash
-./tools/test_runner_watchdog.sh          # 24 cases, no board impact, ~20s
+./tools/test_runner_watchdog.sh          # 37 cases, no board impact, ~30s
 ```
 
 **Do not "verify" this script by pointing it at a closed port.** That is what was
@@ -482,7 +504,11 @@ one case is the whole reason the suite exists.
 
 It also covers escalation, the hourly cap, `BLOCKED`, recovery reset, a stopped
 container, log trimming, and — the v2 lesson — that a broken or missing probe tool
-never triggers a restart.
+never triggers a restart. Section 8 covers the planned night restart: above/below the
+limit, inside/outside the window (05:00 is outside), once per night, unreadable memory
+or a failing `docker top` never restarting and logging once, the shared cap, and that
+a night-time outage still takes the 3-strike path. The fake `docker` answers `top`
+from a file; sections 1–7 run at a fixed midday hour so the night rule cannot fire.
 
 Beyond the suite, two failures can be injected on the board itself. Both drop the
 video feed for a few minutes and both undo in one command:

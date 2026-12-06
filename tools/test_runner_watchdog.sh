@@ -80,6 +80,10 @@ trap cleanup EXIT
     echo '        cat "$SB/exec_output" 2>/dev/null'
     echo '        exit "$(cat "$SB/exec_exit" 2>/dev/null || echo 0)"'
     echo '        ;;'
+    echo '    top)'
+    echo '        cat "$SB/top_output" 2>/dev/null'
+    echo '        exit "$(cat "$SB/top_exit" 2>/dev/null || echo 0)"'
+    echo '        ;;'
     echo 'esac'
     echo 'exit 0'
 } > "$BIN/docker"
@@ -155,15 +159,25 @@ run_watchdog() {
         WATCHDOG_HOST=127.0.0.1 \
         WATCHDOG_PORT="$FIXTURE_PORT" \
         WATCHDOG_CONTAINER=fake-runner \
+        WATCHDOG_HOUR="$TEST_HOUR" \
         HOME="$SANDBOX" \
         "$SCRIPT" >/dev/null 2>&1
 }
 
+# `docker top -eo pid,comm,rss` output with node at $1 MB.
+set_node_mb() {
+    printf 'PID COMMAND RSS\n10 start-runner.sh 8\n11 node %d\n12 yolo-x-nano.eim 64000\n' \
+        "$(($1 * 1024))" > "$SANDBOX/top_output"
+}
+
+# Sections 1-7 run at midday with a small node, so the night rule never fires.
 reset_state() {
     rm -rf "$STATE"
     mkdir -p "$STATE"
-    rm -f "$SANDBOX/restart_calls" "$SANDBOX/docker_calls"
+    rm -f "$SANDBOX/restart_calls" "$SANDBOX/docker_calls" "$SANDBOX/top_exit"
     echo "true" > "$SANDBOX/container_running"
+    TEST_HOUR=12
+    set_node_mb 200
 }
 
 log_tail() { tail -n 1 "$STATE/watchdog.log" 2>/dev/null; }
@@ -321,6 +335,72 @@ reset_state
 start_dead
 run_watchdog; run_watchdog; run_watchdog
 check "real outage still restarts" "1" "$(restart_count)"
+
+# ------------------------------------------------ 8. planned night restart
+# The runner's node leaks ~80-100 MB/day; the last days of each ~8-day cycle
+# were degraded. While HEALTHY, inside 02:00-05:00, above 500 MB: restart once.
+echo
+echo "8. Planned night restart on node memory"
+
+reset_state
+start_healthy
+TEST_HOUR=3; set_node_mb 600
+run_watchdog
+check "night, healthy, node 600 MB: restarts" "1" "$(restart_count)"
+check_contains "planned restart is logged as PLANNED" "PLANNED" "$(grep RESTART "$STATE/watchdog.log" | head -1)"
+run_watchdog; run_watchdog
+check "same night, node still high: no second restart" "1" "$(restart_count)"
+
+reset_state
+start_healthy
+TEST_HOUR=3; set_node_mb 400
+run_watchdog
+check "night, node 400 MB (below limit): no restart" "0" "$(restart_count)"
+
+reset_state
+start_healthy
+TEST_HOUR=14; set_node_mb 900
+run_watchdog
+check "afternoon, node 900 MB: no restart (outside window)" "0" "$(restart_count)"
+
+reset_state
+start_healthy
+TEST_HOUR=5; set_node_mb 900
+run_watchdog
+check "05:00 is outside the window: no restart" "0" "$(restart_count)"
+
+# An unreadable memory value must never cause a restart, and must not spam.
+reset_state
+start_healthy
+TEST_HOUR=3
+printf 'garbage\n' > "$SANDBOX/top_output"
+run_watchdog; run_watchdog; run_watchdog
+check "node RSS unreadable: no restart" "0" "$(restart_count)"
+check "node RSS unreadable: logged once" "1" "$(grep -c "cannot read node RSS" "$STATE/watchdog.log")"
+
+reset_state
+start_healthy
+TEST_HOUR=3; set_node_mb 600
+echo 1 > "$SANDBOX/top_exit"; : > "$SANDBOX/top_output"
+run_watchdog
+check "docker top failing: no restart" "0" "$(restart_count)"
+
+# The planned restart shares the hourly cap.
+reset_state
+start_healthy
+TEST_HOUR=3; set_node_mb 600
+now=$(date +%s); printf '%s\n%s\n' "$now" "$now" > "$STATE/restart_history"
+run_watchdog
+check "cap already reached: planned restart refused" "0" "$(restart_count)"
+check_contains "refused planned restart is BLOCKED" "BLOCKED" "$(log_tail)"
+
+# The ordinary outage path is unchanged inside the window.
+reset_state
+start_dead
+TEST_HOUR=3; set_node_mb 600
+run_watchdog; run_watchdog; run_watchdog
+check "night outage still uses the 3-strike path" "1" "$(restart_count)"
+check_contains "night outage restart is not PLANNED" "not answering" "$(grep RESTART "$STATE/watchdog.log" | head -1)"
 
 echo
 echo "-----------------------------------------"
